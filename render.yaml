@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: koko-meta-feed
+    runtime: python
+    plan: free
+    buildCommand: pip install --upgrade pip
+    startCommand: python3 server.py
+    healthCheckPath: /healthz
+    autoDeploy: true

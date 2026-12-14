@@ -1,0 +1,4 @@
+data/
+__pycache__/
+feed.csv
+server.log
