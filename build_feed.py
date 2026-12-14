@@ -198,11 +198,22 @@ def validate(rows):
             problems.append(f"bad price {r['id']} {r['price']}")
     return problems
 
+def write_csv(rows, path):
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=FIELDS, quoting=csv.QUOTE_MINIMAL, lineterminator="\n")
+        w.writeheader()
+        w.writerows(rows)
+
 def generate():
+    """In-memory version (returns CSV text)."""
     products = fetch_products()
     rows, stats = build_rows(products)
     problems = validate(rows)
-    stats.update({
+    stats.update(_stats(products, rows, problems))
+    return rows_to_csv(rows), stats, problems, products
+
+def _stats(products, rows, problems):
+    return {
         "products": len(products),
         "rows": len(rows),
         "faith_rows": sum(1 for r in rows if r["custom_label_0"] == "faith"),
@@ -211,8 +222,16 @@ def generate():
         "sale_rows": sum(1 for r in rows if r["sale_price"]),
         "problems": len(problems),
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-    })
-    return rows_to_csv(rows), stats, problems, products
+    }
+
+def generate_to_file(path):
+    """Low-memory version: writes the CSV straight to disk. Returns (stats, problems)."""
+    products = fetch_products()
+    rows, stats = build_rows(products)
+    problems = validate(rows)
+    write_csv(rows, path)
+    stats.update(_stats(products, rows, problems))
+    return stats, problems
 
 if __name__ == "__main__":
     out = sys.argv[1] if len(sys.argv) > 1 else "feed.csv"

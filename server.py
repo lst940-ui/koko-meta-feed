@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """KOKO Meta shop helper (Henry Smith / Marlow Wear catalog 628321540359012).
-  GET /feed.csv   Meta catalog data feed (regenerated from koko077.com public products.json, cached; refreshed when older than FEED_TTL_HOURS)
+  GET /feed.csv   Meta catalog data feed (rebuilt from koko077.com public products.json when older than FEED_TTL_HOURS)
   GET /feed.csv.gz
   GET /checkout?products=<variantId>:<qty>,...&coupon=<code>   302 -> https://koko077.com/cart/<variantId>:<qty>,...[?discount=<code>]
   GET /status     JSON: feed generation time, rows, last error
   GET /healthz    ok
-Stdlib only. Read-only against Shopify public storefront JSON; no tokens."""
-import gzip, json, os, re, sys, threading, time, traceback
+Stdlib only, files on disk (low memory for Render free 512 MB). Read-only against Shopify public storefront JSON; no tokens."""
+import gc, gzip, json, os, re, shutil, sys, threading, time, traceback
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlsplit, parse_qs, quote, unquote
 
@@ -16,51 +16,64 @@ import build_feed
 HERE = os.path.dirname(os.path.abspath(__file__))
 SNAPSHOT = os.path.join(HERE, "feed_snapshot.csv.gz")
 SNAPSHOT_META = os.path.join(HERE, "feed_snapshot.meta.json")
+WORK = os.environ.get("FEED_WORK_DIR", "/tmp/koko-meta-feed")
 TTL = float(os.environ.get("FEED_TTL_HOURS", "20")) * 3600
 STORE = "https://koko077.com"
+os.makedirs(WORK, exist_ok=True)
 
 lock = threading.Lock()
 state = {"csv": None, "gz": None, "meta": {}, "ts": 0.0, "last_error": None, "refreshing": False}
+gen_lock = threading.Lock()
 
-def set_feed(csv_bytes, meta, ts):
+def set_feed(csv_path, gz_path, meta, ts):
     with lock:
-        state["csv"] = csv_bytes
-        state["gz"] = gzip.compress(csv_bytes, compresslevel=6)
-        state["meta"] = meta
-        state["ts"] = ts
+        state.update({"csv": csv_path, "gz": gz_path, "meta": meta, "ts": ts})
+
+def gz_file(src, dst):
+    with open(src, "rb") as fi, gzip.open(dst, "wb", compresslevel=6) as fo:
+        shutil.copyfileobj(fi, fo, 1 << 20)
 
 def load_snapshot():
     try:
-        with gzip.open(SNAPSHOT, "rb") as f:
-            data = f.read()
-        meta = {}
-        if os.path.exists(SNAPSHOT_META):
-            meta = json.load(open(SNAPSHOT_META))
+        csv_path = os.path.join(WORK, "snapshot.csv")
+        with gzip.open(SNAPSHOT, "rb") as fi, open(csv_path, "wb") as fo:
+            shutil.copyfileobj(fi, fo, 1 << 20)
+        meta = json.load(open(SNAPSHOT_META)) if os.path.exists(SNAPSHOT_META) else {}
         meta = dict(meta, source="snapshot")
-        set_feed(data, meta, os.path.getmtime(SNAPSHOT))
-        print("snapshot loaded", len(data), flush=True)
+        set_feed(csv_path, SNAPSHOT, meta, os.path.getmtime(SNAPSHOT))
+        print("snapshot loaded", os.path.getsize(csv_path), flush=True)
     except Exception as e:
         print("no snapshot:", e, flush=True)
 
 def refresh(reason=""):
-    with lock:
-        if state["refreshing"]:
+    if not gen_lock.acquire(blocking=False):
+        # another refresh running: wait for it
+        with gen_lock:
             return
-        state["refreshing"] = True
     try:
+        state["refreshing"] = True
         t = time.time()
-        text, stats, problems, _ = build_feed.generate()
+        tmp = os.path.join(WORK, "feed.new.csv")
+        stats, problems = build_feed.generate_to_file(tmp)
         if stats["rows"] < 1000 or problems:
             raise RuntimeError(f"validation failed rows={stats['rows']} problems={problems[:3]}")
+        tmpgz = tmp + ".gz"
+        gz_file(tmp, tmpgz)
+        final = os.path.join(WORK, "feed.live.csv")
+        finalgz = final + ".gz"
+        os.replace(tmp, final)
+        os.replace(tmpgz, finalgz)
         stats = dict(stats, source="live", seconds=round(time.time() - t, 1))
-        set_feed(text.encode("utf-8"), stats, time.time())
+        set_feed(final, finalgz, stats, time.time())
         state["last_error"] = None
         print("refreshed", reason, json.dumps(stats), flush=True)
     except Exception as e:
         state["last_error"] = f"{type(e).__name__}: {e}"
-        print("refresh failed", reason, state["last_error"], traceback.format_exc()[-500:], flush=True)
+        print("refresh failed", reason, state["last_error"], traceback.format_exc()[-800:], flush=True)
     finally:
         state["refreshing"] = False
+        gc.collect()
+        gen_lock.release()
 
 def refresher_loop():
     refresh("startup")
@@ -130,6 +143,19 @@ class H(BaseHTTPRequestHandler):
         if not head:
             self.wfile.write(body)
 
+    def _send_file(self, path, ctype, headers, head):
+        size = os.path.getsize(path)
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(size))
+        for k, v in headers.items():
+            self.send_header(k, v)
+        self.end_headers()
+        if head:
+            return
+        with open(path, "rb") as f:
+            shutil.copyfileobj(f, self.wfile, 1 << 20)
+
     def do_HEAD(self):
         self.route(head=True)
 
@@ -140,12 +166,12 @@ class H(BaseHTTPRequestHandler):
         u = urlsplit(self.path)
         path = u.path.rstrip("/") or "/"
         if path in ("/feed.csv", "/feed.csv.gz", "/feed"):
-            # stale? refresh in background, serve what we have
-            if time.time() - state["ts"] > TTL and not state["refreshing"]:
-                threading.Thread(target=refresh, args=("stale-request",), daemon=True).start()
-            if state["csv"] is None or (time.time() - state["ts"] > TTL and state["meta"].get("source") == "snapshot"):
-                # nothing fresh yet (cold start): wait for a live rebuild (about 15 s) instead of serving an old snapshot
+            stale = time.time() - state["ts"] > TTL
+            if state["csv"] is None or (stale and state["meta"].get("source") == "snapshot"):
+                # cold start with only the snapshot: rebuild now (about 15-40 s) so Meta gets fresh data
                 refresh("request-needs-fresh")
+            elif stale and not state["refreshing"]:
+                threading.Thread(target=refresh, args=("stale-request",), daemon=True).start()
             if state["csv"] is None:
                 return self._send(503, "feed not ready\n", head=head)
             hdr = {"Cache-Control": "public, max-age=3600",
@@ -154,8 +180,8 @@ class H(BaseHTTPRequestHandler):
             if path == "/feed.csv.gz" or "gzip" in (self.headers.get("Accept-Encoding") or ""):
                 hdr["Content-Encoding"] = "gzip"
                 hdr["Vary"] = "Accept-Encoding"
-                return self._send(200, state["gz"], "text/csv; charset=utf-8", hdr, head)
-            return self._send(200, state["csv"], "text/csv; charset=utf-8", hdr, head)
+                return self._send_file(state["gz"], "text/csv; charset=utf-8", hdr, head)
+            return self._send_file(state["csv"], "text/csv; charset=utf-8", hdr, head)
         if path == "/checkout":
             target = checkout_target(u.query)
             self.send_response(302)
@@ -176,7 +202,8 @@ class H(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     load_snapshot()
-    threading.Thread(target=refresher_loop, daemon=True).start()
     port = int(os.environ.get("PORT", "10000"))
+    srv = ThreadingHTTPServer(("0.0.0.0", port), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
     print("listening on", port, flush=True)
-    ThreadingHTTPServer(("0.0.0.0", port), H).serve_forever()
+    refresher_loop()
